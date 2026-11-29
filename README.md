@@ -85,10 +85,13 @@ All settings are environment variables. Only the first one is required.
 
 ```bash
 npm install
-npm run dev          # http://localhost:3000
+cp .env.example .env.local   # then set ADMIN_PASSWORD and SESSION_SECRET in .env.local
+npm run dev                  # http://localhost:3000
 npm run typecheck
 npm test
 ```
+
+If you change `.env.local` while the dev server is running and the admin login keeps sending you back to the login page, stop the server, delete the `.next` folder and start it again. In development Next.js bakes environment values into the code that protects `/admin`, and it can keep an old compiled copy.
 
 The tests cover the "when is something down" logic, login cookies, input validation, the HTTP and TCP checks (against a small local server), and a full down-then-recover run that checks the alerts.
 
