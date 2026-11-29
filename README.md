@@ -4,7 +4,7 @@ Pulsewatch watches your websites and servers. Every few seconds it checks whethe
 
 You run it yourself on your own machine or server. There is no account to create and nothing is sent to a third party.
 
-![Status page](docs/status-page.jpg)
+![Status page](docs/status-page.png)
 
 ## The problem it solves
 
@@ -16,8 +16,13 @@ If your website goes down at 3 am, you find out when a user complains. Pulsewatc
 - Can also require that a page contains some text, or returns a specific status code.
 - Waits for two failed checks in a row before saying something is down, so one slow response does not wake you up.
 - Sends exactly one message when something goes down and one when it recovers.
-- A public status page with the current state, the last 30 days, and a list of past incidents.
-- A private admin page, protected by a password, where you add and edit what is monitored.
+- A public status page that says in plain words whether things are working. The top of the page changes colour (green, amber or red) so you can tell at a glance.
+- On the status page, click any service to see its uptime for 24 hours, 7 days and 30 days, a response-time chart, and its past problems.
+- Post a message at the top of the status page, such as "Maintenance tonight", from the admin page.
+- A private admin page, protected by a password, with summary counts, search and filters, a trend line per service, and templates (website, API, database, Redis, SSH) for adding services quickly.
+- A "Check now" button to test a service immediately instead of waiting for the next scheduled check.
+- A "Send test message" button for each alert channel.
+- Light and dark themes that follow your device setting.
 
 ## Run it
 

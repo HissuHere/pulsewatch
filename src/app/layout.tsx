@@ -12,7 +12,7 @@ export function generateMetadata(): Metadata {
   return { title: `${config.siteName} status`, description: `Live service status for ${config.siteName}.` };
 }
 
-export const viewport: Viewport = { themeColor: [{ media: "(prefers-color-scheme: dark)", color: "#0c1a1e" }, { media: "(prefers-color-scheme: light)", color: "#e8eeea" }] };
+export const viewport: Viewport = { themeColor: [{ media: "(prefers-color-scheme: dark)", color: "#0a1226" }, { media: "(prefers-color-scheme: light)", color: "#e8f3ee" }] };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (

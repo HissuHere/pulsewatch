@@ -1,19 +1,45 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { RelativeTime } from "../live";
+import { LatencyChart, Spark } from "../charts";
+import { StateIcon } from "../icons";
+import { fmtMs, fmtPct, formatWhen, stateOf, STATE_TEXT, type StateKey } from "@/lib/format";
+import { formatDuration } from "@/lib/uptime";
 
 interface MonitorConfig {
   id: number; name: string; type: "http" | "tcp"; target: string; intervalS: number; timeoutMs: number;
   expectedStatus: number | null; keyword: string | null; isPublic: boolean; active: boolean;
   status: "unknown" | "up" | "down"; lastCheckedAt: number | null; lastLatencyMs: number | null; lastError: string | null;
 }
-interface Row { monitor: { id: number }; uptime30d: number | null; config: MonitorConfig }
+interface Hour { ts: number; total: number; ok: number; avgMs: number | null; maxMs: number | null }
+interface Row {
+  monitor: { id: number };
+  uptime24h: number | null; uptime7d: number | null; uptime30d: number | null;
+  latency24h: { min: number | null; avg: number | null; max: number | null };
+  hours: Hour[];
+  latency: { ts: number; ok: boolean; latencyMs: number | null }[];
+  config: MonitorConfig;
+}
+interface Totals { total: number; running: number; down: number; paused: number; waiting: number; uptime30d: number | null; avgMs: number | null }
+interface Notice { message: string; tone: "info" | "maintenance" | "incident" }
 interface Channel { id: number; name: string; kind: "discord" | "slack" | "webhook"; url: string }
+interface Detail {
+  checks: { ts: number; ok: boolean; statusCode: number | null; latencyMs: number | null; error: string | null }[];
+  incidents: { id: number; startedAt: number; resolvedAt: number | null; reason: string | null }[];
+}
 
 const blank = { name: "", type: "http" as "http" | "tcp", target: "", interval: 60, timeoutMs: 10000, expectedStatus: "", keyword: "", isPublic: true, active: true };
 type Form = typeof blank;
+
+const TEMPLATES: { label: string; f: Partial<Form> }[] = [
+  { label: "Website", f: { type: "http", name: "My website", target: "https://", interval: 60, expectedStatus: "", keyword: "" } },
+  { label: "API health check", f: { type: "http", name: "API", target: "https://api.example.com/health", interval: 30, expectedStatus: "200" } },
+  { label: "Postgres database", f: { type: "tcp", name: "Database", target: "localhost:5432", interval: 60 } },
+  { label: "Redis", f: { type: "tcp", name: "Redis", target: "localhost:6379", interval: 60 } },
+  { label: "SSH server", f: { type: "tcp", name: "SSH", target: "my-server.com:22", interval: 120 } },
+];
 
 async function call(url: string, method: string, body?: unknown): Promise<{ ok: boolean; data: any }> {
   const res = await fetch(url, { method, headers: body ? { "content-type": "application/json" } : undefined, body: body ? JSON.stringify(body) : undefined });
@@ -24,15 +50,25 @@ async function call(url: string, method: string, body?: unknown): Promise<{ ok: 
 export function Dashboard() {
   const router = useRouter();
   const [rows, setRows] = useState<Row[] | null>(null);
+  const [totals, setTotals] = useState<Totals | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
   const [channels, setChannels] = useState<Channel[]>([]);
   const [loadError, setLoadError] = useState("");
   const [editing, setEditing] = useState<number | "new" | null>(null);
+  const [filter, setFilter] = useState<"all" | StateKey>("all");
+  const [query, setQuery] = useState("");
+  const [openId, setOpenId] = useState<number | null>(null);
+  const [detail, setDetail] = useState<Detail | null>(null);
+  const [checking, setChecking] = useState<number | null>(null);
+  const [checkNote, setCheckNote] = useState<Record<number, string>>({});
 
   const load = useCallback(async () => {
     try {
       const [m, c] = await Promise.all([call("/api/monitors", "GET"), call("/api/channels", "GET")]);
-      if (!m.ok) throw new Error(m.data?.error ?? "Could not load monitors");
+      if (!m.ok) throw new Error(m.data?.error ?? "Could not load your monitors");
       setRows(m.data.monitors);
+      setTotals(m.data.totals);
+      setNotice(m.data.notice);
       setChannels(c.data ?? []);
       setLoadError("");
     } catch (e) {
@@ -46,10 +82,37 @@ export function Dashboard() {
     return () => clearInterval(id);
   }, [load]);
 
+  const loadDetail = useCallback(async (id: number) => {
+    const r = await call(`/api/monitors/${id}`, "GET");
+    if (r.ok) setDetail(r.data);
+  }, []);
+
+  function toggleDetails(id: number) {
+    if (openId === id) {
+      setOpenId(null);
+      return;
+    }
+    setOpenId(id);
+    setDetail(null);
+    void loadDetail(id);
+  }
+
   async function signOut() {
     await call("/api/auth/logout", "POST");
     router.replace("/login");
     router.refresh();
+  }
+
+  async function checkNow(c: MonitorConfig) {
+    setChecking(c.id);
+    const r = await call(`/api/monitors/${c.id}/check`, "POST");
+    setChecking(null);
+    setCheckNote((n) => ({
+      ...n,
+      [c.id]: !r.ok ? (r.data?.error ?? "Check failed") : r.data.status === "up" ? `Up, answered in ${r.data.latencyMs} ms` : r.data.status === "down" ? `Down: ${r.data.error ?? "no answer"}` : `Failed once (${r.data.error ?? "no answer"}). It counts as down after repeated failures.`,
+    }));
+    void load();
+    if (openId === c.id) void loadDetail(c.id);
   }
 
   async function toggle(c: MonitorConfig) {
@@ -58,63 +121,162 @@ export function Dashboard() {
   }
 
   async function remove(c: MonitorConfig) {
-    if (!confirm(`Delete "${c.name}" and its history? This cannot be undone.`)) return;
+    if (!confirm(`Delete "${c.name}" and all of its history? This cannot be undone.`)) return;
     await call(`/api/monitors/${c.id}`, "DELETE");
+    if (openId === c.id) setOpenId(null);
     void load();
   }
 
+  const counts = useMemo(() => {
+    const c: Record<string, number> = { all: rows?.length ?? 0, up: 0, down: 0, paused: 0, unknown: 0 };
+    for (const r of rows ?? []) c[stateOf(r.config)] += 1;
+    return c;
+  }, [rows]);
+
+  const visible = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return (rows ?? []).filter((r) => (filter === "all" || stateOf(r.config) === filter) && (!q || r.config.name.toLowerCase().includes(q) || r.config.target.toLowerCase().includes(q)));
+  }, [rows, filter, query]);
+
   return (
     <>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-        <h1 style={{ fontSize: "2rem" }}>Monitors</h1>
+      <div className="page-title">
+        <div>
+          <h1>Your services</h1>
+          <p>Pulsewatch checks each one on a schedule and tells you when something stops answering.</p>
+        </div>
         <div className="actions" style={{ marginTop: 0 }}>
-          <button className="btn" onClick={() => setEditing("new")}>Add monitor</button>
+          <button className="btn" onClick={() => setEditing("new")}>Add a service</button>
           <button className="btn ghost" onClick={signOut}>Sign out</button>
         </div>
       </div>
 
       {loadError && <p className="error" role="alert">{loadError}</p>}
+
+      {totals && (
+        <div className="stats">
+          <div className="stat up"><b>{totals.running}</b><span>Running</span></div>
+          <div className="stat down"><b>{totals.down}</b><span>Down</span></div>
+          <div className="stat paused"><b>{totals.paused}</b><span>Paused</span></div>
+          <div className="stat speed"><b>{fmtMs(totals.avgMs).replace("No data", "None yet")}</b><span>Average response, 24 h</span></div>
+        </div>
+      )}
+
       {editing === "new" && <MonitorForm initial={blank} onDone={() => { setEditing(null); void load(); }} onCancel={() => setEditing(null)} />}
 
-      {rows === null && !loadError && <p className="empty">Loading monitors</p>}
-      {rows?.length === 0 && editing !== "new" && <p className="empty">No monitors yet. Add one to start checking a URL or a TCP port.</p>}
-      {rows?.map(({ config: c, uptime30d }) =>
-        editing === c.id ? (
+      {rows?.length === 0 && editing !== "new" && (
+        <div className="panel">
+          <h3>Start here</h3>
+          <p className="quiet">Add a website, API or server and you will see its status within a minute.</p>
+          <div className="guide">
+            <div><b>1. Add a service</b><span>Paste a web address, or a host and port for a server.</span></div>
+            <div><b>2. We check it</b><span>Every 15 seconds or more, as often as you choose.</span></div>
+            <div><b>3. Get alerted</b><span>Add a Discord or Slack link below to be told when it breaks.</span></div>
+          </div>
+          <div className="actions"><button className="btn" onClick={() => setEditing("new")}>Add your first service</button></div>
+        </div>
+      )}
+
+      {rows && rows.length > 0 && (
+        <div className="toolbar">
+          <input type="search" placeholder="Search by name or address" aria-label="Search services" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <div className="chips" role="group" aria-label="Filter by state">
+            {([["all", "All"], ["up", "Running"], ["down", "Down"], ["paused", "Paused"]] as const).map(([k, label]) => (
+              <button key={k} className="chip" aria-pressed={filter === k} onClick={() => setFilter(k)}>{label} ({counts[k]})</button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {rows === null && !loadError && <p className="empty">Loading your services</p>}
+      {rows && rows.length > 0 && visible.length === 0 && <p className="empty">Nothing matches. Clear the search or pick another filter.</p>}
+
+      {visible.map((r) => {
+        const c = r.config;
+        const state = stateOf(c);
+        return editing === c.id ? (
           <MonitorForm key={c.id} id={c.id} initial={toForm(c)} onDone={() => { setEditing(null); void load(); }} onCancel={() => setEditing(null)} />
         ) : (
-          <article className="row" key={c.id}>
-            <div className="row-head">
-              <h3 className="row-name">{c.name}</h3>
-              <span className="state">
-                <span className={`mark ${c.active ? c.status : "paused"}`} aria-hidden="true" />
-                {c.active ? (c.status === "up" ? "Running" : c.status === "down" ? "Down" : "Waiting") : "Paused"}
-              </span>
+          <article className={`mon ${state}`} key={c.id}>
+            <div className="mon-main">
+              <div>
+                <h3 className="mon-name">
+                  {c.name}
+                  <span className={`pill ${state}`}><StateIcon state={state} />{STATE_TEXT[state]}</span>
+                </h3>
+                <p className="mon-target">{c.type === "tcp" ? "Port check" : "Web check"}: {c.target} every {c.intervalS}s{c.isPublic ? "" : ", hidden from the status page"}</p>
+              </div>
+              <Spark points={r.latency} />
+              <div className="mon-nums">
+                <span><b>{fmtPct(r.uptime30d)}</b>30-day uptime</span>
+                <span><b>{c.status === "up" && c.lastLatencyMs !== null ? `${c.lastLatencyMs} ms` : "None"}</b>Last response</span>
+                <span><b><RelativeTime ts={c.lastCheckedAt} fallback="Not yet" /></b>Last checked</span>
+              </div>
             </div>
-            <div className="row-meta">
-              <span>{c.target}</span>
-              <span>
-                Every {c.intervalS}s{c.isPublic ? "" : ", hidden from status page"}
-              </span>
-            </div>
-            <div className="row-meta">
-              <span>
-                Checked <RelativeTime ts={c.lastCheckedAt} fallback="not yet" />
-                {c.lastLatencyMs !== null && c.status === "up" ? `, ${c.lastLatencyMs} ms` : ""}
-                {uptime30d !== null ? `, ${uptime30d}% over 30 days` : ""}
-              </span>
-              {c.status === "down" && c.lastError && <span className="err-detail">{c.lastError}</span>}
-            </div>
+            {c.status === "down" && c.lastError && <p className="mon-error">Latest error: {c.lastError}</p>}
+            {checkNote[c.id] && <p className="quiet" role="status" style={{ marginTop: 8 }}>{checkNote[c.id]}</p>}
             <div className="actions">
+              <button className="btn small" disabled={checking === c.id} onClick={() => checkNow(c)}>{checking === c.id ? "Checking" : "Check now"}</button>
+              <button className="btn ghost small" aria-expanded={openId === c.id} onClick={() => toggleDetails(c.id)}>{openId === c.id ? "Hide details" : "Details"}</button>
               <button className="btn ghost small" onClick={() => setEditing(c.id)}>Edit</button>
               <button className="btn ghost small" onClick={() => toggle(c)}>{c.active ? "Pause" : "Resume"}</button>
               <button className="btn danger small" onClick={() => remove(c)}>Delete</button>
             </div>
-          </article>
-        ),
-      )}
 
-      <h2 className="section-title">Alert channels</h2>
-      <p className="quiet" style={{ marginTop: 0 }}>Pulsewatch posts to every channel when a monitor goes down and when it recovers.</p>
+            {openId === c.id && (
+              <div className="detail">
+                <div className="detail-cols">
+                  <div>
+                    <h4 className="mini-title" style={{ marginTop: 0 }}>Response time, last 24 hours</h4>
+                    <LatencyChart hours={r.hours} label={`Response time of ${c.name} over the last 24 hours`} />
+                    <div className="chart-foot">
+                      <span>24 hours ago</span>
+                      <span>fastest {fmtMs(r.latency24h.min)}, average {fmtMs(r.latency24h.avg)}, slowest {fmtMs(r.latency24h.max)}</span>
+                      <span>Now</span>
+                    </div>
+                    <p className="quiet" style={{ marginTop: 10 }}>Uptime: {fmtPct(r.uptime24h)} today, {fmtPct(r.uptime7d)} this week, {fmtPct(r.uptime30d)} this month.</p>
+                  </div>
+                  <div>
+                    <h4 className="mini-title" style={{ marginTop: 0 }}>Latest checks</h4>
+                    {!detail ? <p className="quiet">Loading</p> : detail.checks.length === 0 ? <p className="quiet">No checks yet.</p> : (
+                      <table className="table">
+                        <thead><tr><th>When</th><th>Result</th><th>Time</th></tr></thead>
+                        <tbody>
+                          {detail.checks.slice(0, 8).map((k) => (
+                            <tr key={k.ts}>
+                              <td>{formatWhen(k.ts).replace(" UTC", "")}</td>
+                              <td><span className={`res ${k.ok ? "ok" : "bad"}`}>{k.ok ? "Up" : (k.error ?? "Failed")}</span></td>
+                              <td>{k.latencyMs !== null ? `${k.latencyMs} ms` : "-"}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                </div>
+                {detail && detail.incidents.length > 0 && (
+                  <>
+                    <h4 className="mini-title">Past outages</h4>
+                    <ul className="mini-list">
+                      {detail.incidents.slice(0, 5).map((i) => (
+                        <li key={i.id}>
+                          <span>{formatWhen(i.startedAt)}{i.reason ? `, ${i.reason}` : ""}</span>
+                          <span>{i.resolvedAt ? `Lasted ${formatDuration(i.resolvedAt - i.startedAt)}` : "Still down"}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+              </div>
+            )}
+          </article>
+        );
+      })}
+
+      <NoticeEditor current={notice} onSaved={(n) => { setNotice(n); }} />
+
+      <h2 className="section-head" style={{ fontSize: "1.35rem", fontWeight: 800 }}>Alert channels</h2>
+      <p className="quiet" style={{ marginTop: -4 }}>When a service goes down, and again when it comes back, Pulsewatch posts to every channel below.</p>
       <ChannelList channels={channels} reload={load} />
     </>
   );
@@ -145,59 +307,126 @@ function MonitorForm({ id, initial, onDone, onCancel }: { id?: number; initial: 
     const r = await call(id ? `/api/monitors/${id}` : "/api/monitors", id ? "PUT" : "POST", toPayload(f));
     setBusy(false);
     if (r.ok) onDone();
-    else setError(r.data?.error ?? "Could not save the monitor");
+    else setError(r.data?.error ?? "Could not save this service");
   }
 
   return (
     <form className="panel" onSubmit={submit}>
+      <h3>{id ? "Edit service" : "Add a service"}</h3>
+      <p className="quiet">{f.type === "http" ? "Pulsewatch opens this address like a browser would. A response from 200 to 399 counts as up." : "Pulsewatch tries to open a connection to this port. If it connects, the server is up."}</p>
+      {!id && (
+        <div className="tmpls">
+          <span className="quiet">Start from:</span>
+          {TEMPLATES.map((t) => (
+            <button type="button" key={t.label} className="chip" aria-pressed={false} onClick={() => setF((p) => ({ ...p, ...t.f }))}>{t.label}</button>
+          ))}
+        </div>
+      )}
       <div className="grid2">
         <div className="field">
           <label htmlFor="m-name">Name</label>
           <input id="m-name" type="text" value={f.name} onChange={(e) => set("name", e.target.value)} required maxLength={80} placeholder="Marketing site" />
+          <span className="hint">Shown on the status page.</span>
         </div>
         <div className="field">
-          <label htmlFor="m-type">Check type</label>
+          <label htmlFor="m-type">What to check</label>
           <select id="m-type" value={f.type} onChange={(e) => set("type", e.target.value as Form["type"])}>
-            <option value="http">Web page or API (HTTP)</option>
-            <option value="tcp">Port (TCP)</option>
+            <option value="http">A web page or API</option>
+            <option value="tcp">A server port</option>
           </select>
         </div>
       </div>
       <div className="field">
-        <label htmlFor="m-target">{f.type === "http" ? "URL" : "Host and port"}</label>
+        <label htmlFor="m-target">{f.type === "http" ? "Web address" : "Host and port"}</label>
         <input id="m-target" type="text" value={f.target} onChange={(e) => set("target", e.target.value)} required placeholder={f.type === "http" ? "https://example.com/health" : "db.example.com:5432"} />
       </div>
       <div className="grid2">
         <div className="field">
           <label htmlFor="m-int">Check every (seconds)</label>
           <input id="m-int" type="number" min={15} max={86400} value={f.interval} onChange={(e) => set("interval", Number(e.target.value))} required />
+          <span className="hint">15 is the fastest. 60 suits most sites.</span>
         </div>
         <div className="field">
           <label htmlFor="m-to">Give up after (milliseconds)</label>
           <input id="m-to" type="number" min={1000} max={60000} step={500} value={f.timeoutMs} onChange={(e) => set("timeoutMs", Number(e.target.value))} required />
+          <span className="hint">10000 means 10 seconds.</span>
         </div>
       </div>
       {f.type === "http" && (
         <div className="grid2">
           <div className="field">
-            <label htmlFor="m-status">Expected status code</label>
-            <input id="m-status" type="number" min={100} max={599} value={f.expectedStatus} onChange={(e) => set("expectedStatus", e.target.value)} placeholder="Any 2xx or 3xx" />
+            <label htmlFor="m-status">Required status code (optional)</label>
+            <input id="m-status" type="number" min={100} max={599} value={f.expectedStatus} onChange={(e) => set("expectedStatus", e.target.value)} placeholder="Any 200 to 399" />
           </div>
           <div className="field">
-            <label htmlFor="m-kw">Page must contain</label>
-            <input id="m-kw" type="text" value={f.keyword} onChange={(e) => set("keyword", e.target.value)} placeholder="Optional text" maxLength={200} />
+            <label htmlFor="m-kw">Page must contain (optional)</label>
+            <input id="m-kw" type="text" value={f.keyword} onChange={(e) => set("keyword", e.target.value)} placeholder="Some text on the page" maxLength={200} />
           </div>
         </div>
       )}
       <div className="field">
-        <label className="check"><input type="checkbox" checked={f.isPublic} onChange={(e) => set("isPublic", e.target.checked)} /> Show on the public status page</label>
+        <label className="check"><input type="checkbox" checked={f.isPublic} onChange={(e) => set("isPublic", e.target.checked)} /> Show this on the public status page</label>
       </div>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="actions">
-        <button className="btn" disabled={busy}>{busy ? "Saving" : id ? "Save changes" : "Add monitor"}</button>
+        <button className="btn" disabled={busy}>{busy ? "Saving" : id ? "Save changes" : "Add service"}</button>
         <button type="button" className="btn ghost" onClick={onCancel}>Cancel</button>
       </div>
     </form>
+  );
+}
+
+function NoticeEditor({ current, onSaved }: { current: Notice | null; onSaved: (n: Notice | null) => void }) {
+  const [message, setMessage] = useState("");
+  const [tone, setTone] = useState<Notice["tone"]>("info");
+  const [loaded, setLoaded] = useState(false);
+  const [note, setNote] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!loaded && current !== undefined) {
+      setMessage(current?.message ?? "");
+      setTone(current?.tone ?? "info");
+      setLoaded(true);
+    }
+  }, [current, loaded]);
+
+  async function save(clear: boolean) {
+    setNote("");
+    setError("");
+    const r = await call("/api/settings", "PUT", { message: clear ? "" : message, tone });
+    if (r.ok) {
+      onSaved(r.data.notice);
+      if (clear) setMessage("");
+      setNote(clear ? "Notice removed from the status page." : "Notice is now showing on the status page.");
+    } else setError(r.data?.error ?? "Could not save the notice");
+  }
+
+  return (
+    <div className="panel">
+      <h3>Message on the status page</h3>
+      <p className="quiet">Use this for planned maintenance or to say you are looking into a problem. It appears at the top of the public page until you remove it.</p>
+      <div className="field">
+        <label htmlFor="n-msg">Message</label>
+        <textarea id="n-msg" value={message} onChange={(e) => setMessage(e.target.value)} maxLength={500} placeholder="Example: We are upgrading our database tonight from 22:00 to 23:00 UTC. Short interruptions are expected." />
+      </div>
+      <div className="grid2">
+        <div className="field">
+          <label htmlFor="n-tone">Style</label>
+          <select id="n-tone" value={tone} onChange={(e) => setTone(e.target.value as Notice["tone"])}>
+            <option value="info">Information (blue)</option>
+            <option value="maintenance">Planned maintenance (amber)</option>
+            <option value="incident">Problem we are fixing (red)</option>
+          </select>
+        </div>
+      </div>
+      {error && <p className="error" role="alert">{error}</p>}
+      {note && <p className="ok-note" role="status">{note}</p>}
+      <div className="actions">
+        <button className="btn" onClick={() => save(false)} disabled={!message.trim()}>Show on status page</button>
+        {current && <button className="btn ghost" onClick={() => save(true)}>Remove message</button>}
+      </div>
+    </div>
   );
 }
 
@@ -222,7 +451,7 @@ function ChannelList({ channels, reload }: { channels: Channel[]; reload: () => 
     setNote("");
     setError("");
     const r = await call(`/api/channels/${c.id}`, "POST");
-    if (r.ok) setNote(`Test message sent to ${c.name}.`); else setError(`Test failed: ${r.data?.error ?? "no response"}`);
+    if (r.ok) setNote(`Test message sent to ${c.name}. Check the channel to confirm it arrived.`); else setError(`Test failed: ${r.data?.error ?? "no response"}`);
   }
 
   async function remove(c: Channel) {
@@ -233,14 +462,11 @@ function ChannelList({ channels, reload }: { channels: Channel[]; reload: () => 
 
   return (
     <>
-      {channels.length === 0 && <p className="empty">No channels yet. Add a Discord, Slack or webhook URL to get alerts.</p>}
+      {channels.length === 0 && <p className="empty">No channels yet, so nobody is alerted. Add a Discord, Slack or webhook link below.</p>}
       {channels.map((c) => (
-        <div className="row" key={c.id}>
-          <div className="row-head">
-            <span className="row-name">{c.name}</span>
-            <span className="quiet">{c.kind} at {c.url}</span>
-          </div>
-          <div className="actions">
+        <div className="channel" key={c.id}>
+          <div><span className="kind">{c.kind}</span><b>{c.name}</b> <span className="quiet">{c.url}</span></div>
+          <div className="actions" style={{ marginTop: 0 }}>
             <button className="btn ghost small" onClick={() => test(c)}>Send test message</button>
             <button className="btn danger small" onClick={() => remove(c)}>Remove</button>
           </div>
@@ -248,24 +474,25 @@ function ChannelList({ channels, reload }: { channels: Channel[]; reload: () => 
       ))}
       {note && <p className="ok-note" role="status">{note}</p>}
       <form className="panel" onSubmit={add}>
+        <h3>Add an alert channel</h3>
         <div className="grid2">
           <div className="field">
-            <label htmlFor="c-name">Channel name</label>
-            <input id="c-name" type="text" value={name} onChange={(e) => setName(e.target.value)} required maxLength={60} placeholder="Ops alerts" />
+            <label htmlFor="c-name">Name</label>
+            <input id="c-name" type="text" value={name} onChange={(e) => setName(e.target.value)} required maxLength={60} placeholder="Team alerts" />
           </div>
           <div className="field">
-            <label htmlFor="c-kind">Type</label>
+            <label htmlFor="c-kind">Where</label>
             <select id="c-kind" value={kind} onChange={(e) => setKind(e.target.value as Channel["kind"])}>
               <option value="discord">Discord</option>
               <option value="slack">Slack</option>
-              <option value="webhook">Generic webhook (JSON)</option>
+              <option value="webhook">Any other app (JSON webhook)</option>
             </select>
           </div>
         </div>
         <div className="field">
-          <label htmlFor="c-url">Webhook URL</label>
-          <input id="c-url" type="url" value={url} onChange={(e) => setUrl(e.target.value)} required placeholder="https://discord.com/api/webhooks/…" />
-          <span className="hint">The URL is stored on your server and only shown here with its path hidden.</span>
+          <label htmlFor="c-url">Webhook link</label>
+          <input id="c-url" type="url" value={url} onChange={(e) => setUrl(e.target.value)} required placeholder={kind === "discord" ? "https://discord.com/api/webhooks/..." : kind === "slack" ? "https://hooks.slack.com/services/..." : "https://your-app.com/hooks/pulsewatch"} />
+          <span className="hint">{kind === "discord" ? "In Discord: channel settings, Integrations, Webhooks, New Webhook, Copy URL." : kind === "slack" ? "Create an Incoming Webhook in your Slack app settings and paste its URL." : "Pulsewatch sends a JSON message to this address."} The link is stored on your server and is shown here with its path hidden.</span>
         </div>
         {error && <p className="error" role="alert">{error}</p>}
         <button className="btn" disabled={busy}>{busy ? "Adding" : "Add channel"}</button>

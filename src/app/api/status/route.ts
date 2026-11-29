@@ -8,10 +8,13 @@ export function GET() {
   return NextResponse.json(
     {
       status: s.overall,
+      notice: s.notice,
+      uptime30d: s.totals.uptime30d,
       monitors: s.monitors.map((m) => ({
         name: m.monitor.name,
         status: m.monitor.status,
         uptime24h: m.uptime24h,
+        uptime7d: m.uptime7d,
         uptime30d: m.uptime30d,
         latencyMs: m.monitor.lastLatencyMs,
         lastCheckedAt: m.monitor.lastCheckedAt,

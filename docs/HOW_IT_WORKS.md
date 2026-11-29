@@ -70,6 +70,9 @@ src/
     db.ts                 Opens the SQLite file and creates the tables.
     repo.ts               Every database query lives here.
     summary.ts            Collects data for the status page (uptime, history).
+    insights.ts           Extra queries: hourly response times, latest checks, the status page message.
+    hours.ts              Turns raw check data into 24 hourly buckets for the response-time chart.
+    format.ts             Small helpers that turn numbers and times into readable text.
     uptime.ts             Small helpers for percentages and the 30-day strips.
     trace.ts              Turns recent checks into the heartbeat line on the status page.
     session.ts            Creates and verifies the signed login cookie.
@@ -78,11 +81,20 @@ src/
     config.ts             Reads settings from environment variables.
   app/
     page.tsx              The public status page.
+    charts.tsx            The response-time chart and the small trend lines.
     admin/                The admin page where you manage monitors and alert channels.
     login/                The login page.
     api/                  The HTTP endpoints the admin page calls.
 tests/                    Automated tests.
 ```
+
+## What "Check now" does
+
+The button calls `/api/monitors/<id>/check`. That runs the exact same function the timer uses (`checkAndRecord` in `scheduler.ts`), so the result is saved, incidents open or close, and alerts fire just like a scheduled check. It is limited to 6 clicks a minute per service.
+
+## How the response-time chart is built
+
+For each service the database groups the last 24 hours of checks by hour and works out the average response time of the successful ones. `hours.ts` then makes sure there are exactly 24 buckets, even for hours with no data, and `charts.tsx` draws them as a line. An hour with failed checks gets a pink band behind it.
 
 ## The database
 
@@ -94,6 +106,7 @@ SQLite is a database that is just one file. There is nothing to install or run.
 | `checks` | One row per check that ran: when, success or not, how long it took. |
 | `incidents` | Each outage: when it started, when it ended, the error. |
 | `channels` | Where to send alerts: Discord, Slack or webhook addresses. |
+| `settings` | Small saved values. Right now it holds the message shown at the top of the status page. |
 
 Old rows in `checks` are deleted after 30 days so the file does not grow forever.
 

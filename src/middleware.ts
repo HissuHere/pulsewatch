@@ -2,7 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { SESSION_COOKIE, verifySessionToken } from "@/lib/session";
 
 export const config = {
-  matcher: ["/admin/:path*", "/api/monitors/:path*", "/api/monitors", "/api/channels/:path*", "/api/channels"],
+  matcher: ["/admin/:path*", "/api/monitors/:path*", "/api/monitors", "/api/channels/:path*", "/api/channels", "/api/settings"],
 };
 
 export async function middleware(req: NextRequest) {

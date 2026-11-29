@@ -46,4 +46,9 @@ export const channelSchema = z.object({
 });
 export type ChannelInput = z.infer<typeof channelSchema>;
 
+export const noticeSchema = z.object({
+  message: z.string().trim().max(500, "Keep the notice under 500 characters"),
+  tone: z.enum(["info", "maintenance", "incident"]).default("info"),
+});
+
 export const loginSchema = z.object({ password: z.string().min(1).max(200) });
