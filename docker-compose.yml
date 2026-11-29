@@ -1,0 +1,17 @@
+services:
+  pulsewatch:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env}
+      SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET in .env}
+      SITE_NAME: ${SITE_NAME:-Pulsewatch}
+      FAILURE_THRESHOLD: ${FAILURE_THRESHOLD:-2}
+      RETENTION_DAYS: ${RETENTION_DAYS:-30}
+    volumes:
+      - pulsewatch-data:/data
+
+volumes:
+  pulsewatch-data:
