@@ -1,12 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { RelativeTime } from "../live";
 import { LatencyChart, Spark } from "../charts";
 import { StateIcon } from "../icons";
 import { fmtMs, fmtPct, formatWhen, stateOf, STATE_TEXT, type StateKey } from "@/lib/format";
 import { formatDuration } from "@/lib/uptime";
+import { RowsSkeleton, StatsSkeleton } from "./skeleton";
 
 interface MonitorConfig {
   id: number; name: string; type: "http" | "tcp"; target: string; intervalS: number; timeoutMs: number;
@@ -25,7 +26,7 @@ interface Row {
 interface Totals { total: number; running: number; down: number; paused: number; waiting: number; uptime30d: number | null; avgMs: number | null }
 interface Notice { message: string; tone: "info" | "maintenance" | "incident" }
 interface Channel { id: number; name: string; kind: "discord" | "slack" | "webhook"; url: string }
-interface Detail {
+interface Detail { id?: number;
   checks: { ts: number; ok: boolean; statusCode: number | null; latencyMs: number | null; error: string | null }[];
   incidents: { id: number; startedAt: number; resolvedAt: number | null; reason: string | null }[];
 }
@@ -41,10 +42,10 @@ const TEMPLATES: { label: string; f: Partial<Form> }[] = [
   { label: "SSH server", f: { type: "tcp", name: "SSH", target: "my-server.com:22", interval: 120 } },
 ];
 
-async function call(url: string, method: string, body?: unknown): Promise<{ ok: boolean; data: any }> {
+async function call(url: string, method: string, body?: unknown): Promise<{ ok: boolean; status: number; data: any }> {
   const res = await fetch(url, { method, headers: body ? { "content-type": "application/json" } : undefined, body: body ? JSON.stringify(body) : undefined });
   const data = res.status === 204 ? null : await res.json().catch(() => null);
-  return { ok: res.ok, data };
+  return { ok: res.ok, status: res.status, data };
 }
 
 export function Dashboard() {
@@ -52,7 +53,7 @@ export function Dashboard() {
   const [rows, setRows] = useState<Row[] | null>(null);
   const [totals, setTotals] = useState<Totals | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
-  const [channels, setChannels] = useState<Channel[]>([]);
+  const [channels, setChannels] = useState<Channel[] | null>(null);
   const [loadError, setLoadError] = useState("");
   const [editing, setEditing] = useState<number | "new" | null>(null);
   const [filter, setFilter] = useState<"all" | StateKey>("all");
@@ -61,31 +62,60 @@ export function Dashboard() {
   const [detail, setDetail] = useState<Detail | null>(null);
   const [checking, setChecking] = useState<number | null>(null);
   const [checkNote, setCheckNote] = useState<Record<number, string>>({});
+  const [busyIds, setBusyIds] = useState<Set<number>>(new Set());
+  const [removing, setRemoving] = useState<Set<number>>(new Set());
+  const [updatedAt, setUpdatedAt] = useState<number | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const fails = useRef(0);
+  const openRef = useRef<number | null>(null);
+  openRef.current = openId;
+  const rowsLoaded = useRef(false);
+  rowsLoaded.current = rows !== null;
+  const mark = (set: typeof setBusyIds, id: number, on: boolean) => set((p) => { const n = new Set(p); if (on) n.add(id); else n.delete(id); return n; });
 
   const load = useCallback(async () => {
+    setRefreshing(true);
     try {
       const [m, c] = await Promise.all([call("/api/monitors", "GET"), call("/api/channels", "GET")]);
-      if (!m.ok) throw new Error(m.data?.error ?? "Could not load your monitors");
+      if (m.status === 401) { router.replace("/login"); return; }
+      if (!m.ok) throw new Error(m.data?.error ?? "Could not load your services.");
       setRows(m.data.monitors);
       setTotals(m.data.totals);
       setNotice(m.data.notice);
-      setChannels(c.data ?? []);
+      if (c.ok) setChannels(c.data ?? []);
+      setUpdatedAt(Date.now());
+      fails.current = 0;
       setLoadError("");
     } catch (e) {
-      setLoadError(e instanceof Error ? e.message : "Could not load data");
+      fails.current += 1;
+      // One missed poll is noise. Only say something once it keeps failing.
+      if (fails.current >= 2 || !rowsLoaded.current) setLoadError(e instanceof Error ? e.message : "Could not load data.");
+    } finally {
+      setRefreshing(false);
     }
+  }, [router]);
+
+  const loadDetail = useCallback(async (id: number) => {
+    const r = await call(`/api/monitors/${id}`, "GET");
+    if (r.ok && openRef.current === id) setDetail({ ...r.data, id });
   }, []);
 
   useEffect(() => {
     void load();
-    const id = setInterval(() => void load(), 10000);
-    return () => clearInterval(id);
-  }, [load]);
-
-  const loadDetail = useCallback(async (id: number) => {
-    const r = await call(`/api/monitors/${id}`, "GET");
-    if (r.ok) setDetail(r.data);
-  }, []);
+    const tick = () => {
+      if (document.visibilityState !== "visible") return;
+      void load();
+      if (openRef.current !== null) void loadDetail(openRef.current);
+    };
+    const id = setInterval(tick, 5000);
+    document.addEventListener("visibilitychange", tick);
+    window.addEventListener("online", tick);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", tick);
+      window.removeEventListener("online", tick);
+    };
+  }, [load, loadDetail]);
 
   function toggleDetails(id: number) {
     if (openId === id) {
@@ -93,6 +123,7 @@ export function Dashboard() {
       return;
     }
     setOpenId(id);
+    openRef.current = id;
     setDetail(null);
     void loadDetail(id);
   }
@@ -116,15 +147,33 @@ export function Dashboard() {
   }
 
   async function toggle(c: MonitorConfig) {
-    await call(`/api/monitors/${c.id}`, "PUT", toPayload({ ...toForm(c), active: !c.active }));
+    const next = !c.active;
+    mark(setBusyIds, c.id, true);
+    // Show the change straight away, then let the server confirm it.
+    setRows((p) => p && p.map((r) => (r.config.id === c.id ? { ...r, config: { ...r.config, active: next } } : r)));
+    const r = await call(`/api/monitors/${c.id}`, "PUT", toPayload({ ...toForm(c), active: next }));
+    mark(setBusyIds, c.id, false);
+    if (!r.ok) setCheckNote((n) => ({ ...n, [c.id]: r.data?.error ?? `Could not ${next ? "resume" : "pause"} this service.` }));
     void load();
   }
 
   async function remove(c: MonitorConfig) {
     if (!confirm(`Delete "${c.name}" and all of its history? This cannot be undone.`)) return;
-    await call(`/api/monitors/${c.id}`, "DELETE");
+    mark(setBusyIds, c.id, true);
+    const r = await call(`/api/monitors/${c.id}`, "DELETE");
+    if (!r.ok) {
+      mark(setBusyIds, c.id, false);
+      setCheckNote((n) => ({ ...n, [c.id]: r.data?.error ?? "Could not delete this service." }));
+      return;
+    }
+    mark(setRemoving, c.id, true);
     if (openId === c.id) setOpenId(null);
-    void load();
+    setTimeout(() => {
+      setRows((p) => p && p.filter((x) => x.config.id !== c.id));
+      mark(setRemoving, c.id, false);
+      mark(setBusyIds, c.id, false);
+      void load();
+    }, 200);
   }
 
   const counts = useMemo(() => {
@@ -151,8 +200,18 @@ export function Dashboard() {
         </div>
       </div>
 
-      {loadError && <p className="error" role="alert">{loadError}</p>}
+      {loadError && <p className={`error${rows ? " soft" : ""}`} role="alert">{loadError} Retrying automatically.</p>}
+      {rows === null && loadError && <p><button className="btn small" onClick={() => void load()}>Try again</button></p>}
 
+      {rows !== null && (
+        <div className="live-bar" role="status">
+          <span className={`live-dot ${loadError ? "stale" : "on"}`} aria-hidden="true" />
+          <span>{loadError ? "Showing the last data we got." : "Live."} Updated <RelativeTime ts={updatedAt} fallback="just now" /></span>
+          <button onClick={() => void load()} disabled={refreshing}>{refreshing ? "Refreshing" : "Refresh now"}</button>
+        </div>
+      )}
+
+      {rows === null && !loadError && <StatsSkeleton />}
       {totals && (
         <div className="stats">
           <div className="stat up"><b>{totals.running}</b><span>Running</span></div>
@@ -188,7 +247,7 @@ export function Dashboard() {
         </div>
       )}
 
-      {rows === null && !loadError && <p className="empty">Loading your services</p>}
+      {rows === null && !loadError && <RowsSkeleton />}
       {rows && rows.length > 0 && visible.length === 0 && <p className="empty">Nothing matches. Clear the search or pick another filter.</p>}
 
       {visible.map((r) => {
@@ -197,7 +256,7 @@ export function Dashboard() {
         return editing === c.id ? (
           <MonitorForm key={c.id} id={c.id} initial={toForm(c)} onDone={() => { setEditing(null); void load(); }} onCancel={() => setEditing(null)} />
         ) : (
-          <article className={`mon ${state}`} key={c.id}>
+          <article className={`mon ${state}${removing.has(c.id) ? " removing" : ""}`} key={c.id} aria-busy={busyIds.has(c.id) || undefined}>
             <div className="mon-main">
               <div>
                 <h3 className="mon-name">
@@ -216,11 +275,11 @@ export function Dashboard() {
             {c.status === "down" && c.lastError && <p className="mon-error">Latest error: {c.lastError}</p>}
             {checkNote[c.id] && <p className="quiet" role="status" style={{ marginTop: 8 }}>{checkNote[c.id]}</p>}
             <div className="actions">
-              <button className="btn small" disabled={checking === c.id} onClick={() => checkNow(c)}>{checking === c.id ? "Checking" : "Check now"}</button>
+              <button className="btn small" disabled={checking === c.id} onClick={() => checkNow(c)}>{checking === c.id ? <><span className="spin-ico spin" aria-hidden="true" />Checking</> : "Check now"}</button>
               <button className="btn ghost small" aria-expanded={openId === c.id} onClick={() => toggleDetails(c.id)}>{openId === c.id ? "Hide details" : "Details"}</button>
               <button className="btn ghost small" onClick={() => setEditing(c.id)}>Edit</button>
-              <button className="btn ghost small" onClick={() => toggle(c)}>{c.active ? "Pause" : "Resume"}</button>
-              <button className="btn danger small" onClick={() => remove(c)}>Delete</button>
+              <button className="btn ghost small" disabled={busyIds.has(c.id)} onClick={() => toggle(c)}>{c.active ? "Pause" : "Resume"}</button>
+              <button className="btn danger small" disabled={busyIds.has(c.id)} onClick={() => remove(c)}>{busyIds.has(c.id) ? "Deleting" : "Delete"}</button>
             </div>
 
             {openId === c.id && (
@@ -238,7 +297,7 @@ export function Dashboard() {
                   </div>
                   <div>
                     <h4 className="mini-title" style={{ marginTop: 0 }}>Latest checks</h4>
-                    {!detail ? <p className="quiet">Loading</p> : detail.checks.length === 0 ? <p className="quiet">No checks yet.</p> : (
+                    {!detail || detail.id !== c.id ? <div role="status" aria-label="Loading checks"><span className="skel skel-line" /><span className="skel skel-line w80" /><span className="skel skel-line w60" /><span className="skel skel-line w80" /></div> : detail.checks.length === 0 ? <p className="quiet">No checks yet.</p> : (
                       <table className="table">
                         <thead><tr><th>When</th><th>Result</th><th>Time</th></tr></thead>
                         <tbody>
@@ -254,7 +313,7 @@ export function Dashboard() {
                     )}
                   </div>
                 </div>
-                {detail && detail.incidents.length > 0 && (
+                {detail && detail.id === c.id && detail.incidents.length > 0 && (
                   <>
                     <h4 className="mini-title">Past outages</h4>
                     <ul className="mini-list">
@@ -379,23 +438,27 @@ function MonitorForm({ id, initial, onDone, onCancel }: { id?: number; initial: 
 function NoticeEditor({ current, onSaved }: { current: Notice | null; onSaved: (n: Notice | null) => void }) {
   const [message, setMessage] = useState("");
   const [tone, setTone] = useState<Notice["tone"]>("info");
-  const [loaded, setLoaded] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [busy, setBusy] = useState<"" | "save" | "clear">("");
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
 
+  // Follow the server (another tab, another admin) until the user starts typing.
   useEffect(() => {
-    if (!loaded && current !== undefined) {
+    if (!dirty) {
       setMessage(current?.message ?? "");
       setTone(current?.tone ?? "info");
-      setLoaded(true);
     }
-  }, [current, loaded]);
+  }, [current, dirty]);
 
   async function save(clear: boolean) {
     setNote("");
     setError("");
+    setBusy(clear ? "clear" : "save");
     const r = await call("/api/settings", "PUT", { message: clear ? "" : message, tone });
+    setBusy("");
     if (r.ok) {
+      setDirty(false);
       onSaved(r.data.notice);
       if (clear) setMessage("");
       setNote(clear ? "Notice removed from the status page." : "Notice is now showing on the status page.");
@@ -408,12 +471,12 @@ function NoticeEditor({ current, onSaved }: { current: Notice | null; onSaved: (
       <p className="quiet">Use this for planned maintenance or to say you are looking into a problem. It appears at the top of the public page until you remove it.</p>
       <div className="field">
         <label htmlFor="n-msg">Message</label>
-        <textarea id="n-msg" value={message} onChange={(e) => setMessage(e.target.value)} maxLength={500} placeholder="Example: We are upgrading our database tonight from 22:00 to 23:00 UTC. Short interruptions are expected." />
+        <textarea id="n-msg" value={message} onChange={(e) => { setDirty(true); setMessage(e.target.value); }} maxLength={500} placeholder="Example: We are upgrading our database tonight from 22:00 to 23:00 UTC. Short interruptions are expected." />
       </div>
       <div className="grid2">
         <div className="field">
           <label htmlFor="n-tone">Style</label>
-          <select id="n-tone" value={tone} onChange={(e) => setTone(e.target.value as Notice["tone"])}>
+          <select id="n-tone" value={tone} onChange={(e) => { setDirty(true); setTone(e.target.value as Notice["tone"]); }}>
             <option value="info">Information (blue)</option>
             <option value="maintenance">Planned maintenance (amber)</option>
             <option value="incident">Problem we are fixing (red)</option>
@@ -423,20 +486,23 @@ function NoticeEditor({ current, onSaved }: { current: Notice | null; onSaved: (
       {error && <p className="error" role="alert">{error}</p>}
       {note && <p className="ok-note" role="status">{note}</p>}
       <div className="actions">
-        <button className="btn" onClick={() => save(false)} disabled={!message.trim()}>Show on status page</button>
-        {current && <button className="btn ghost" onClick={() => save(true)}>Remove message</button>}
+        <button className="btn" onClick={() => save(false)} disabled={!message.trim() || busy !== ""}>{busy === "save" ? "Publishing" : "Show on status page"}</button>
+        {current && <button className="btn ghost" onClick={() => save(true)} disabled={busy !== ""}>{busy === "clear" ? "Removing" : "Remove message"}</button>}
+        {current && !dirty && <span className="quiet">Live on the status page now.</span>}
       </div>
     </div>
   );
 }
 
-function ChannelList({ channels, reload }: { channels: Channel[]; reload: () => void }) {
+function ChannelList({ channels, reload }: { channels: Channel[] | null; reload: () => void }) {
   const [name, setName] = useState("");
   const [kind, setKind] = useState<Channel["kind"]>("discord");
   const [url, setUrl] = useState("");
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
+  const [working, setWorking] = useState<Record<number, "test" | "remove">>({});
+  const work = (id: number, v: "test" | "remove" | null) => setWorking((p) => { const n = { ...p }; if (v) n[id] = v; else delete n[id]; return n; });
 
   async function add(e: React.FormEvent) {
     e.preventDefault();
@@ -450,25 +516,31 @@ function ChannelList({ channels, reload }: { channels: Channel[]; reload: () => 
   async function test(c: Channel) {
     setNote("");
     setError("");
+    work(c.id, "test");
     const r = await call(`/api/channels/${c.id}`, "POST");
+    work(c.id, null);
     if (r.ok) setNote(`Test message sent to ${c.name}. Check the channel to confirm it arrived.`); else setError(`Test failed: ${r.data?.error ?? "no response"}`);
   }
 
   async function remove(c: Channel) {
     if (!confirm(`Remove the channel "${c.name}"?`)) return;
-    await call(`/api/channels/${c.id}`, "DELETE");
+    work(c.id, "remove");
+    const r = await call(`/api/channels/${c.id}`, "DELETE");
+    work(c.id, null);
+    if (!r.ok) setError(r.data?.error ?? "Could not remove the channel.");
     reload();
   }
 
   return (
     <>
-      {channels.length === 0 && <p className="empty">No channels yet, so nobody is alerted. Add a Discord, Slack or webhook link below.</p>}
-      {channels.map((c) => (
-        <div className="channel" key={c.id}>
+      {channels === null && <div role="status" aria-label="Loading channels">{[0, 1].map((i) => <div className="channel" key={i}><span className="skel skel-line w40" /><span className="skel skel-btn" /></div>)}</div>}
+      {channels?.length === 0 && <p className="empty">No channels yet, so nobody is alerted. Add a Discord, Slack or webhook link below.</p>}
+      {(channels ?? []).map((c) => (
+        <div className={`channel${working[c.id] ? " dim" : ""}`} key={c.id}>
           <div><span className="kind">{c.kind}</span><b>{c.name}</b> <span className="quiet">{c.url}</span></div>
           <div className="actions" style={{ marginTop: 0 }}>
-            <button className="btn ghost small" onClick={() => test(c)}>Send test message</button>
-            <button className="btn danger small" onClick={() => remove(c)}>Remove</button>
+            <button className="btn ghost small" disabled={!!working[c.id]} onClick={() => test(c)}>{working[c.id] === "test" ? "Sending" : "Send test message"}</button>
+            <button className="btn danger small" disabled={!!working[c.id]} onClick={() => remove(c)}>{working[c.id] === "remove" ? "Removing" : "Remove"}</button>
           </div>
         </div>
       ))}

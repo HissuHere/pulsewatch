@@ -32,7 +32,7 @@ export default function StatusPage() {
 
   return (
     <main className="wrap">
-      <AutoRefresh seconds={30} />
+      <AutoRefresh seconds={15} />
       <header className="topbar">
         <Link href="/" className="brand">
           <Logo />
@@ -186,7 +186,7 @@ export default function StatusPage() {
       )}
 
       <footer className="foot">
-        <span>This page refreshes by itself every 30 seconds.</span>
+        <span>This page refreshes by itself every 15 seconds, and as soon as you return to this tab.</span>
         <a href="/api/status">JSON feed</a>
         <span>Powered by Pulsewatch</span>
       </footer>

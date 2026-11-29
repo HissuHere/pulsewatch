@@ -1,18 +1,29 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 
-/** Re-fetches the server component data on an interval. */
-export function AutoRefresh({ seconds = 30 }: { seconds?: number }) {
+/** Re-fetches the server component data on an interval, and right away when the tab comes back into view. */
+export function AutoRefresh({ seconds = 15 }: { seconds?: number }) {
   const router = useRouter();
+  const [pending, startTransition] = useTransition();
   useEffect(() => {
-    const id = setInterval(() => {
-      if (document.visibilityState === "visible") router.refresh();
-    }, seconds * 1000);
-    return () => clearInterval(id);
+    const refresh = () => {
+      if (document.visibilityState === "visible") startTransition(() => router.refresh());
+    };
+    const id = setInterval(refresh, seconds * 1000);
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("online", refresh);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("online", refresh);
+    };
   }, [router, seconds]);
-  return null;
+  useEffect(() => {
+    document.body.toggleAttribute("data-refreshing", pending);
+  }, [pending]);
+  return <span className="sr" role="status">{pending ? "Updating" : ""}</span>;
 }
 
 function ago(ms: number): string {
