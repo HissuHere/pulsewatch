@@ -1,111 +1,95 @@
 # Pulsewatch
 
-A self-hosted uptime monitor with a public status page. Point it at your websites, APIs and TCP ports. It checks them on a schedule, shows the results on a status page, and posts to Discord, Slack or any webhook when something goes down or comes back.
+Pulsewatch watches your websites and servers. Every few seconds it checks whether they respond. If one stops responding, it sends you a message on Discord or Slack, and it shows the current status on a public web page.
 
-One container, one SQLite file, no external services.
+You run it yourself on your own machine or server. There is no account to create and nothing is sent to a third party.
 
 ![Status page](docs/status-page.jpg)
 
-## What it does
+## The problem it solves
 
-- **HTTP and TCP checks.** For HTTP you can require a specific status code or a keyword in the response body. Per-monitor interval (15 s and up) and timeout.
-- **No false alarms from one dropped request.** A monitor goes down only after N consecutive failures (default 2), and you get exactly one alert when it goes down and one when it recovers.
-- **Public status page.** An overall verdict, a heartbeat trace of recent checks (a flatline means everything failed), a 30-day availability strip per service, 24 h and 30 d uptime, and an incident history. Mark any monitor private to keep it off the page.
-- **Alerts.** Discord, Slack, or a generic JSON webhook, with a "send test message" button. Webhook URLs are stored server-side and are never sent back to the browser in full.
-- **Embeds.** `/api/status` returns JSON and `/api/badge/<id>.svg` returns an uptime badge for a README.
-- **Small and safe by default.** Signed httpOnly session cookie, login rate limiting, request validation with zod, automatic pruning of old check history.
+If your website goes down at 3 am, you find out when a user complains. Pulsewatch finds out first, tells you, and tells you again when it is back. The status page lets your users check for themselves instead of messaging you.
+
+## What you get
+
+- Checks web addresses (HTTP) and server ports (TCP) on a schedule you choose.
+- Can also require that a page contains some text, or returns a specific status code.
+- Waits for two failed checks in a row before saying something is down, so one slow response does not wake you up.
+- Sends exactly one message when something goes down and one when it recovers.
+- A public status page with the current state, the last 30 days, and a list of past incidents.
+- A private admin page, protected by a password, where you add and edit what is monitored.
 
 ## Run it
 
-You need Docker, or Node 24 or newer.
+You need [Docker](https://www.docker.com/products/docker-desktop/), or Node.js 24 or newer.
+
+With Docker:
 
 ```bash
-cp .env.example .env
-# edit .env: set ADMIN_PASSWORD and SESSION_SECRET
+cp .env.example .env      # then open .env and set ADMIN_PASSWORD and SESSION_SECRET
 docker compose up -d
 ```
-
-Open `http://localhost:3000` for the status page and `http://localhost:3000/admin` to add monitors.
 
 Without Docker:
 
 ```bash
-npm ci
+npm install
 npm run build
-ADMIN_PASSWORD=... SESSION_SECRET=... npm start
+ADMIN_PASSWORD=choose-a-password SESSION_SECRET=any-long-random-text npm start
 ```
 
-Generate a secret with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`.
+Then open:
 
-### Deploying
+- `http://localhost:3000` for the public status page
+- `http://localhost:3000/admin` to log in and add things to monitor
 
-Put it behind a reverse proxy that terminates TLS (Caddy, nginx, Traefik) and forward `X-Forwarded-Proto` and `X-Forwarded-For`. The session cookie is marked `Secure` when the request arrived over HTTPS.
+`SESSION_SECRET` is just a long random string the app uses to sign your login cookie. You can generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`.
 
-**It needs a long-running Node process.** The scheduler runs inside the server and the data lives in a SQLite file on disk, so serverless platforms such as Vercel will not work. Use a VM, a container host or a Fly/Railway-style service with a persistent volume.
+## How it works, in short
 
-## Configuration
+1. The app starts a timer that wakes up every 5 seconds.
+2. Each time, it looks in the database for checks that are due and runs them.
+3. Every result (up or down, and how long it took) is saved in a SQLite file.
+4. A small piece of logic decides if a service just went down or just came back. Only those two moments trigger a message.
+5. The status page and admin page read the same database and show what is in it.
 
-| Variable | Default | Meaning |
+For a file-by-file explanation, read **[docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md)**.
+
+## Settings
+
+All settings are environment variables. Only the first one is required.
+
+| Variable | Default | What it does |
 | --- | --- | --- |
-| `ADMIN_PASSWORD` | none | Password for `/admin`. Required, the dashboard stays locked without it. |
-| `SESSION_SECRET` | derived | Key used to sign session cookies. Set it in production. |
-| `DATA_DIR` | `./data` | Folder for the SQLite database. `/data` in Docker. |
-| `SITE_NAME` | `Pulsewatch` | Name shown on the status page. |
-| `FAILURE_THRESHOLD` | `2` | Consecutive failures before a monitor counts as down. |
-| `RETENTION_DAYS` | `30` | How long check history is kept. |
-| `MAX_CONCURRENCY` | `10` | Checks allowed to run at the same time. |
+| `ADMIN_PASSWORD` | none | Password for the admin page. |
+| `SESSION_SECRET` | derived from the password | Signs the login cookie. Set your own in production. |
+| `DATA_DIR` | `./data` | Folder where the database file is stored. |
+| `SITE_NAME` | `Pulsewatch` | Title shown on the status page. |
+| `FAILURE_THRESHOLD` | `2` | Failed checks in a row before a service counts as down. |
+| `RETENTION_DAYS` | `30` | How long old check results are kept. |
+| `MAX_CONCURRENCY` | `10` | How many checks can run at the same moment. |
 
-## How it works
+## Limits you should know about
 
-```
-instrumentation.ts ──► scheduler (tick every 5 s)
-                          │  due monitors, capped by MAX_CONCURRENCY
-                          ▼
-                       checker (fetch / net.connect, with timeouts)
-                          │
-                          ▼
-                    state machine ── threshold + transitions (pure, unit-tested)
-                          │
-              ┌───────────┴────────────┐
-              ▼                        ▼
-      SQLite (node:sqlite)        alerts (Discord / Slack / webhook)
-      monitors, checks, incidents
-              ▲
-   Next.js pages and route handlers read it for the status page, admin and API
-```
+- **It needs a computer that stays on.** The timer lives inside the app and the data lives in a file, so it cannot run on serverless hosts such as Vercel. A cheap VPS, a home server or any Docker host works.
+- **One admin, one password.** There are no user accounts. That suits a personal or small-team tool.
+- **It can check private addresses.** That is intended, because checking your internal services is a main use. It is also why the admin page must stay private.
+- **Back up the `data` folder** if you care about the history.
 
-- The scheduler starts from Next's `instrumentation` hook and is a `globalThis` singleton, so dev hot reloads do not stack timers.
-- Storage uses Node's built-in `node:sqlite`, so there is no native module to compile.
-- Uptime and the daily strips are computed in SQL from the `checks` table, and old rows are pruned every few hours.
-- Admin routes are protected by middleware that verifies the session cookie with Web Crypto, so it runs on the edge runtime.
-
-## Security notes
-
-- Monitors can target any URL the server can reach, including private addresses. That is intentional, since checking internal services is a core use case, and it is why the admin area is password protected. Do not expose `/admin` to people you would not trust with that.
-- Set a long, unique `ADMIN_PASSWORD`. Logins are limited to 8 attempts per IP per 10 minutes.
-- Back up the `/data` volume to keep your history.
-
-## Development
+## Develop
 
 ```bash
 npm install
-cp .env.example .env.local   # then set ADMIN_PASSWORD
-npm run dev                  # http://localhost:3000
+npm run dev          # http://localhost:3000
 npm run typecheck
-npm test                     # unit tests plus integration tests against a local HTTP server
+npm test
 ```
 
-The tests cover the failure-threshold state machine, session signing, validation, uptime maths, alert payloads, the HTTP and TCP checkers, and the full down, alert, recover lifecycle against an in-memory database.
+The tests cover the "when is something down" logic, login cookies, input validation, the HTTP and TCP checks (against a small local server), and a full down-then-recover run that checks the alerts.
 
-## API
+## Built with
 
-| Route | Auth | Description |
-| --- | --- | --- |
-| `GET /api/status` | public | Overall status, public monitors, recent incidents |
-| `GET /api/health` | public | Liveness probe for load balancers |
-| `GET /api/badge/:id.svg` | public | 30-day uptime badge for a public monitor |
-| `GET/POST /api/monitors`, `PUT/DELETE /api/monitors/:id` | session | Manage monitors |
-| `GET/POST /api/channels`, `POST/DELETE /api/channels/:id` | session | Manage alert channels (POST on an id sends a test) |
+Next.js, TypeScript, SQLite (Node's built-in `node:sqlite`), Zod for input validation, Vitest for tests, Docker.
 
 ## License
 
