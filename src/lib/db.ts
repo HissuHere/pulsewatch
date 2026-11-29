@@ -4,7 +4,9 @@ import path from "node:path";
 import { config } from "./config";
 
 // node:sqlite is loaded through process.getBuiltinModule so the bundler never resolves it.
-const g = globalThis as unknown as { __pwDb?: DatabaseSync };
+// The handle is kept on globalThis so hot reloads in development reuse one connection.
+// __pwSchema remembers which table definitions that connection has already applied.
+const g = globalThis as unknown as { __pwDb?: DatabaseSync; __pwSchema?: string };
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS monitors (
@@ -58,7 +60,15 @@ CREATE TABLE IF NOT EXISTS settings (
 `;
 
 export function db(): DatabaseSync {
-  if (g.__pwDb) return g.__pwDb;
+  if (g.__pwDb) {
+    // A long-running dev server can hold a connection that was opened before the schema
+    // changed. Applying the (idempotent) schema again adds any new tables.
+    if (g.__pwSchema !== SCHEMA) {
+      g.__pwDb.exec(SCHEMA);
+      g.__pwSchema = SCHEMA;
+    }
+    return g.__pwDb;
+  }
   const { DatabaseSync: Ctor } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
   const dir = path.resolve(config.dataDir);
   const memory = process.env.DB_PATH === ":memory:";
@@ -67,10 +77,12 @@ export function db(): DatabaseSync {
   handle.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
   handle.exec(SCHEMA);
   g.__pwDb = handle;
+  g.__pwSchema = SCHEMA;
   return handle;
 }
 
 export function closeDb() {
   g.__pwDb?.close();
   g.__pwDb = undefined;
+  g.__pwSchema = undefined;
 }
